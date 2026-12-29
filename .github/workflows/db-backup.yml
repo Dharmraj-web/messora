@@ -1,0 +1,76 @@
+name: Messora Encrypted Daily Database Backup
+
+on:
+  schedule:
+    # 02:30 IST = 21:00 UTC daily
+    - cron: '0 21 * * *'
+  workflow_dispatch:
+
+jobs:
+  backup:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Install PostgreSQL client, age, and AWS CLI
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y postgresql-client age awscli
+
+      - name: Run pg_dump and encrypt with age
+        env:
+          DATABASE_URL: ${{ secrets.PROD_DATABASE_URL }}
+          AGE_PUBLIC_KEY: ${{ secrets.BACKUP_AGE_PUBLIC_KEY }}
+        run: |
+          STAMP=$(date -u +%Y%m%d-%H%M%S)
+          DAY_OF_MONTH=$(date -u +%d)
+          DAY_OF_WEEK=$(date -u +%u)
+
+          pg_dump --format=custom --compress=9 --no-owner --no-acl "$DATABASE_URL" -f "messora-${STAMP}.dump"
+          age -r "$AGE_PUBLIC_KEY" -o "messora-${STAMP}.dump.age" "messora-${STAMP}.dump"
+          rm -f "messora-${STAMP}.dump"
+
+          sha256sum "messora-${STAMP}.dump.age" > "messora-${STAMP}.dump.age.sha256"
+          ls -lh "messora-${STAMP}.dump.age"
+          cat "messora-${STAMP}.dump.age.sha256"
+
+          echo "STAMP=$STAMP" >> $GITHUB_ENV
+          if [ "$DAY_OF_MONTH" = "01" ]; then
+            echo "TIER=monthly" >> $GITHUB_ENV
+          elif [ "$DAY_OF_WEEK" = "7" ]; then
+            echo "TIER=weekly" >> $GITHUB_ENV
+          else
+            echo "TIER=daily" >> $GITHUB_ENV
+          fi
+
+      - name: Upload encrypted backup to Cloudflare R2
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_BACKUP_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_BACKUP_SECRET_ACCESS_KEY }}
+          R2_ENDPOINT_URL: ${{ secrets.R2_ENDPOINT_URL }}
+          R2_BACKUP_BUCKET: ${{ secrets.R2_BACKUP_BUCKET }}
+        run: |
+          aws s3 cp "messora-${STAMP}.dump.age" "s3://${R2_BACKUP_BUCKET}/${TIER}/messora-${STAMP}.dump.age" --endpoint-url "$R2_ENDPOINT_URL"
+          aws s3 cp "messora-${STAMP}.dump.age.sha256" "s3://${R2_BACKUP_BUCKET}/${TIER}/messora-${STAMP}.dump.age.sha256" --endpoint-url "$R2_ENDPOINT_URL"
+
+      - name: Prune expired backups (7 daily, 4 weekly, 6 monthly)
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_BACKUP_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_BACKUP_SECRET_ACCESS_KEY }}
+          R2_ENDPOINT_URL: ${{ secrets.R2_ENDPOINT_URL }}
+          R2_BACKUP_BUCKET: ${{ secrets.R2_BACKUP_BUCKET }}
+        run: |
+          prune_tier() {
+            tier="$1"
+            keep="$2"
+            files=$(aws s3 ls "s3://${R2_BACKUP_BUCKET}/${tier}/" --endpoint-url "$R2_ENDPOINT_URL" | awk '{print $4}' | grep '\.dump\.age$' | sort -r)
+            count=0
+            for f in $files; do
+              count=$((count + 1))
+              if [ "$count" -gt "$keep" ]; then
+                aws s3 rm "s3://${R2_BACKUP_BUCKET}/${tier}/${f}" --endpoint-url "$R2_ENDPOINT_URL"
+                aws s3 rm "s3://${R2_BACKUP_BUCKET}/${tier}/${f}.sha256" --endpoint-url "$R2_ENDPOINT_URL" || true
+              fi
+            done
+          }
+          prune_tier daily 7
+          prune_tier weekly 4
+          prune_tier monthly 6
